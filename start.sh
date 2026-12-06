@@ -4906,6 +4906,300 @@ EOF"
     read -rp "👉 Press [ENTER] to return to menu choice..." dummy
 }
 
+install_bc250_mastag_fsr4_boot_driver_cachyOS() {
+    local CYAN='\033[0;36m' local GREEN='\033[0;32m' local YELLOW='\033[1;33m'
+    local RED='\033[0;31m' local DIM='\033[38;2;110;110;110m' local RESET='\033[0m'
+
+    local mesa_build_log="/var/log/bc250_toolbox.log"
+    local host_driver_dir="/opt/bc250-gfx1013"
+    local target_lib="${host_driver_dir}/lib64/libvulkan_radeon.so"
+    local icd_json="${host_driver_dir}/share/vulkan/icd.d/radeon_icd.x86_64.json"
+    local boot_conf="/etc/environment.d/99-bc250-gfx1013.conf"
+    local perf_conf="/etc/environment.d/99-bc250-perf.conf"
+    local wrapper_bin="/usr/local/bin/bc250-dx-boost"
+    local container="bc250-build-box"
+
+    # Resolve target user and home directory cleanly on CachyOS
+    local target_user="${REAL_USER:-${SUDO_USER:-$USER}}"
+    local target_home
+    target_home=$(getent passwd "$target_user" | cut -d: -f6)
+    target_home="${target_home:-/home/${target_user}}"
+
+    local mesa_ref="${BC250_MESA_REF:-auto}"
+    local base_since="2026-09-01" base_until="now"
+    local mesa_git_url="https://freedesktop.org"
+    local patch_uri="https://githubusercontent.com"
+
+    clear
+    echo -e "${CYAN}====================================================================${RESET}"
+    echo -e "   ⚙️ BC-250 DIRECTMESH + FSR4: BUILD MESA 27.0.0-devel (CachyOS)"
+    echo -e "${CYAN}====================================================================${RESET}"
+
+    # Detect and offer to remove a previously installed override layer
+    if [[ -f "$target_lib" ]]; then
+        local file_bytes; file_bytes=$(stat -c %s "$target_lib" 2>/dev/null || echo "0")
+        echo -e "\n  ${YELLOW}[⚠] Existing BC-250 driver override found (${file_bytes} bytes) at ${target_lib}.${RESET}"
+        if confirm "Safely remove the existing driver override layer before proceeding?"; then
+            sudo rm -f "$boot_conf" "$perf_conf" "$wrapper_bin" "$icd_json" 2>/dev/null || true
+            sudo sed -i '/VK_DRIVER_FILES/d' /etc/environment 2>/dev/null || true
+            sudo rm -rf "$host_driver_dir" 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "\n  ${CYAN}[ℹ] This builds the MastaG DirectMesh + FSR4 patches into Mesa and sets the driver to load automatically at boot.${RESET}"
+    if confirm "Proceed with the DirectMesh + FSR4 driver build and boot-time installation?"; then
+        # Ensure Podman is installed on CachyOS
+        if ! command -v podman &>/dev/null; then
+            echo -e "${YELLOW}[ℹ] Installing podman via pacman...${RESET}"
+            sudo pacman -S --needed --noconfirm podman || {
+                echo -e "${RED}❌ ERROR: Failed to install podman.${RESET}"
+                return 1
+            }
+        fi
+
+        local log_dir; log_dir=$(dirname "$mesa_build_log")
+        [[ ! -d "$log_dir" ]] && sudo mkdir -p "$log_dir" 2>/dev/null
+        sudo rm -f "$mesa_build_log" && sudo touch "$mesa_build_log" && sudo chmod 666 "$mesa_build_log" 2>/dev/null || true
+        sudo podman rm -f "$container" &>/dev/null || true
+
+        # Abort helper: tear down the container and wait for the user
+        _bc250_fix_abort() {
+            echo -e "${RED}❌ ERROR: $1${RESET}"
+            [[ -n "${2:-}" ]] && echo -e "${DIM}   Log: $mesa_build_log${RESET}"
+            sudo podman rm -f bc250-build-box --force &>/dev/null || true
+            read -rp "👉 Press [ENTER] to return to dashboard..." dummy
+        }
+
+        echo -e "\n${GREEN}[+] Step 1/6: Spawning pristine root container (Fedora 43)...${RESET}"
+        sudo podman run -d --pull=always --net=host --ipc=host --name "$container" registry.fedoraproject.org/fedora-minimal:43 sleep infinity >> "$mesa_build_log" 2>&1 \
+            || { _bc250_fix_abort "Could not start build container." log; return 0; }
+
+        echo -e "${GREEN}[+] Step 2/6: Provisioning container compiler toolchain...${RESET}"
+        sudo podman exec "$container" microdnf install -y --setopt=install_weak_deps=0 \
+            git patch wget tar gzip findutils which python3 python3-mako python3-pyyaml python3-packaging \
+            meson ninja-build gcc gcc-c++ pkgconf-pkg-config bison flex glslang \
+            libdrm-devel libX11-devel libXext-devel libXrandr-devel xorg-x11-proto-devel libxcb-devel \
+            libxshmfence-devel expat-devel zlib-devel libzstd-devel elfutils-libelf-devel \
+            wayland-devel wayland-protocols-devel >> "$mesa_build_log" 2>&1 \
+            || { _bc250_fix_abort "Toolchain install failed (a package name may have changed)." log; return 0; }
+
+        echo -e "${GREEN}[+] Step 3/6: Cloning Mesa history (no file contents yet)...${RESET}"
+        sudo podman exec "$container" git clone --filter=blob:none --no-checkout "$mesa_git_url" /root/mesa >> "$mesa_build_log" 2>&1 \
+            || { _bc250_fix_abort "Failed to clone Mesa." log; return 0; }
+
+        echo -e "${GREEN}[+] Step 4/6: Staging GFX1013 patch set...${RESET}"
+        sudo podman exec "$container" mkdir -p /root/patches /root/patches_clean
+        if [[ -n "${BC250_PATCH_DIR:-}" && -d "$BC250_PATCH_DIR" ]]; then
+            echo -e "    ${DIM}Using local patches from: $BC250_PATCH_DIR${RESET}"
+            sudo podman cp "$BC250_PATCH_DIR/." "$container":/root/patches/ >> "$mesa_build_log" 2>&1
+        else
+            sudo podman exec "$container" wget -qO /root/patches/MastaG-Mesa-Patches-Git.tar.gz "$patch_uri" >> "$mesa_build_log" 2>&1 \
+                || { _bc250_fix_abort "Patch tarball download failed: $patch_uri" log; return 0; }
+            sudo podman exec "$container" tar -xzf /root/patches/MastaG-Mesa-Patches-Git.tar.gz -C /root/patches/ >> "$mesa_build_log" 2>&1 \
+                || { _bc250_fix_abort "Patch tarball could not be extracted." log; return 0; }
+        fi
+
+        sudo podman exec "$container" sh -c "find /root/patches -type f -name '000[0-9]-*.patch' -exec cp {} /root/patches_clean/ \\;"
+        if [[ -z "$(sudo podman exec "$container" sh -c 'ls /root/patches_clean')" ]]; then
+            sudo podman exec "$container" sh -c "find /root/patches -type f -name '*.patch' -exec cp {} /root/patches_clean/ \\;"
+        fi
+
+        echo -e "    ${DIM}Patch set staged (applied in filename order):${RESET}"
+        sudo podman exec "$container" sh -c "ls -1 /root/patches_clean | sort" | sed 's/^/      /'
+        if [[ -z "$(sudo podman exec "$container" sh -c 'ls /root/patches_clean')" ]]; then
+            _bc250_fix_abort "No .patch files found after download/extract." log; return 0
+        fi
+        echo -e "${GREEN}[+] Step 4b/6: Selecting Mesa base commit (${mesa_ref})...${RESET}"
+        local base_sha="$mesa_ref"
+        if [[ "$mesa_ref" == "auto" ]]; then
+            base_sha=$(sudo podman exec -i "$container" python3 - "$base_since" "$base_until" 2>>"$mesa_build_log" <<'PY'
+import glob, re, subprocess, sys
+repo = '/root/mesa' if len(sys.argv) < 4 else sys.argv[3]
+pdir = '/root/patches_clean' if len(sys.argv) < 5 else sys.argv[4]
+since, until = sys.argv[1], sys.argv[2]
+want = {}
+for f in sorted(glob.glob(pdir + '/*.patch')):
+    cur = None
+    for line in open(f, encoding='utf-8', errors='replace'):
+        m = re.match(r'diff --git a/(\S+) b/\S+', line)
+        if m:
+            cur = m.group(1)
+            continue
+        m = re.match(r'index ([0-9a-f]+)\.\.[0-9a-f]+', line)
+        if m and cur is not None:
+            if cur not in want:
+                want[cur] = None if set(m.group(1)) == {'0'} else m.group(1)
+            cur = None
+want = {k: v for k, v in want.items() if v}
+paths = sorted(want)
+revs = subprocess.run(['git', '-C', repo, 'rev-list', 'HEAD', '--since=' + since, '--until=' + until],
+                      capture_output=True, text=True, check=True).stdout.split()
+sys.stderr.write('pin: %d files to match across %d candidate commits\n' % (len(paths), len(revs)))
+best, best_n = None, -1
+for c in revs:
+    out = subprocess.run(['git', '-C', repo, 'ls-tree', c, '--'] + paths,
+                         capture_output=True, text=True).stdout
+    have = {}
+    for l in out.splitlines():
+        meta, p = l.split('\t', 1)
+        have[p] = meta.split()[2]
+    n = sum(1 for p in paths if p in have and have[p].startswith(want[p]))
+    if n > best_n:
+        best, best_n = c, n
+    if n == len(paths):
+        sys.stderr.write('pin: exact base %s (%d/%d)\n' % (c[:12], n, len(paths)))
+        print(c)
+        sys.exit(0)
+if best:
+    sys.stderr.write('pin: no exact base; best %s matches %d/%d\n' % (best[:12], best_n, len(paths)))
+    print(best)
+    sys.exit(3)
+sys.exit(1)
+PY
+)
+            if [[ -z "$base_sha" ]]; then
+                _bc250_fix_abort "Could not find a Mesa commit matching the patch headers (try BC250_MESA_REF=<sha>)." log; return 0
+            fi
+            grep -E "^pin:" "$mesa_build_log" | sed 's/^/    /'
+        fi
+
+        sudo podman exec "$container" git -C /root/mesa checkout -q "$base_sha" >> "$mesa_build_log" 2>&1 \
+            || { _bc250_fix_abort "Could not check out Mesa ref '${base_sha}'." log; return 0; }
+
+        local force_ver="${BC250_FORCE_VERSION-27.0.0-devel}"
+        if [[ -n "$force_ver" ]]; then
+            sudo podman exec "$container" sh -c "echo '${force_ver}' > /root/mesa/VERSION" >> "$mesa_build_log" 2>&1
+            echo -e "    ${DIM}VERSION relabelled to ${force_ver} (label only)${RESET}"
+        fi
+        local mesa_ver; mesa_ver=$(sudo podman exec "$container" cat /root/mesa/VERSION 2>/dev/null)
+        local mesa_sha; mesa_sha=$(sudo podman exec "$container" git -C /root/mesa rev-parse --short HEAD 2>/dev/null)
+        echo -e "    ${DIM}Mesa source: ${mesa_ver:-unknown} @ ${mesa_sha:-unknown}${RESET}"
+
+        if sudo podman exec "$container" sh -c "grep -B4 'ver_minor = info->ip\\[AMD_IP_COMPUTE\\].ver_minor = 1' /root/mesa/src/amd/common/ac_gpu_info.c | grep -q 'GFX1013'"; then
+            echo -e "    ${DIM}Upstream already has the GFX10.1 IP-minor fix; dropping that duplicate hunk from 0001.${RESET}"
+            sudo podman exec -i "$container" python3 - <<'PY' >> "$mesa_build_log" 2>&1
+import glob, re
+for f in glob.glob('/root/patches_clean/0001-*.patch'):
+    t = open(f, encoding='utf-8').read()
+    parts = re.split(r'(?m)^(?=@@ )', t)
+    kept = [parts[0]]
+    for h in parts[1:]:
+        if re.search(r'(?m)^\+\s+ASICREV_IS\(device_info->external_rev, GFX1013\)\)\)', h):
+            tail = re.search(r'(?m)^-- $', h)
+            if tail:
+                kept.append(h[tail.start():])
+            continue
+        kept.append(h)
+    open(f, 'w', encoding='utf-8').write(''.join(kept))
+    print('trimmed', f)
+PY
+        fi
+
+        echo -e "${GREEN}[+] Step 5/6: Applying patches...${RESET}"
+        local patch_list; patch_list=$(sudo podman exec "$container" sh -c "find /root/patches_clean -maxdepth 1 -type f -name '*.patch' | sort")
+        local patch_err=0 patch_file name
+        while read -r patch_file; do
+            [[ -z "$patch_file" ]] && continue
+            name=$(basename "$patch_file")
+            echo -e "    -> Applying: [$name]"
+            if ! sudo podman exec "$container" sh -c "cd /root/mesa && patch -p1 --fuzz=0 --no-backup-if-mismatch -t < $patch_file" >> "$mesa_build_log" 2>&1; then
+                echo -e "${RED}❌ Patch mismatch on $name.${RESET}"
+                patch_err=1
+                break
+            fi
+        done <<< "$patch_list"
+
+        if [[ "$patch_err" -eq 1 ]]; then
+            grep -E "FAILED|Reversed|can't find file|No such file" "$mesa_build_log" | head -10
+            echo -e "${YELLOW}   These patches may need a different Mesa base commit.${RESET}"
+            echo -e "${YELLOW}   Pin an older commit and retry:  BC250_MESA_REF=<sha> (source was ${mesa_ver:-?} @ ${mesa_sha:-?})${RESET}"
+            _bc250_fix_abort "Patching failed. Build aborted." log; return 0
+        fi
+        echo -e "${GREEN}[+] Step 6/6: Running native compilation engine (Est: 4-8 mins)...${RESET}"
+        echo -e "    ${DIM}Monitor progress in another terminal: tail -f $mesa_build_log${RESET}"
+        sudo podman exec -e PYTHONDONTWRITEBYTECODE=1 "$container" sh -c "cd /root/mesa && meson setup build/ -Dgallium-drivers= -Dvulkan-drivers=amd -Dbuildtype=release -Dllvm=disabled -Dvideo-codecs= -Db_lto=false" >> "$mesa_build_log" 2>&1 \
+            || { grep -iE "ERROR|not found" "$mesa_build_log" | tail -5; _bc250_fix_abort "meson setup failed (likely a missing build dependency)." log; return 0; }
+        sudo podman exec -e PYTHONDONTWRITEBYTECODE=1 "$container" sh -c "cd /root/mesa && ninja -C build/ src/amd/vulkan/libvulkan_radeon.so src/amd/vulkan/radeon_devenv_icd.x86_64.json" >> "$mesa_build_log" 2>&1 \
+            || { grep -E "FAILED:|error:" "$mesa_build_log" | head -5; _bc250_fix_abort "Ninja build failed." log; return 0; }
+
+        if ! sudo podman exec "$container" test -f /root/mesa/build/src/amd/vulkan/libvulkan_radeon.so; then
+            _bc250_fix_abort "libvulkan_radeon.so was not produced." log; return 0
+        fi
+
+        # ---- Export the built driver to the host ----
+        echo -e "${GREEN}[+] Exporting driver to ${host_driver_dir}...${RESET}"
+        sudo mkdir -p "${host_driver_dir}/lib64" "${host_driver_dir}/share/vulkan/icd.d" /etc/environment.d 2>/dev/null
+        local temp_staging="/tmp/bc250_compile_staging"
+        rm -rf "$temp_staging" && mkdir -p "$temp_staging"
+
+        sudo podman cp "$container":/root/mesa/build/src/amd/vulkan/libvulkan_radeon.so "$temp_staging/" >> "$mesa_build_log" 2>&1
+        sudo mv -f "$temp_staging/libvulkan_radeon.so" "$target_lib"
+
+        sudo podman cp "$container":/root/mesa/build/src/amd/vulkan/radeon_devenv_icd.x86_64.json "$temp_staging/" >> "$mesa_build_log" 2>&1
+        sed -i 's|"library_path": *"[^"]*"|"library_path": "'"$target_lib"'"|' "$temp_staging/radeon_devenv_icd.x86_64.json"
+        sudo cp -f "$temp_staging/radeon_devenv_icd.x86_64.json" "$icd_json"
+
+        sudo podman rm -f "$container" --force &>/dev/null || true
+        rm -rf "$temp_staging"
+        unset -f _bc250_fix_abort
+
+        # ---- Boot-time layer (CachyOS / pacman) ----
+        if ! command -v numactl &>/dev/null; then
+            echo -e "${YELLOW}[ℹ] Installing numactl (used by the boost wrapper) via pacman...${RESET}"
+            sudo pacman -S --needed --noconfirm numactl
+        fi
+
+        # Performance environment, loaded for every session at boot
+        sudo bash -c "cat << 'EOF' > $perf_conf
+# BC-250 performance overrides
+RADV_PERF_HACKS=ngg_streamout
+RADV_DEBUG=nooutoforder
+EOF"
+
+        # Optional launch wrapper: bc250-dx-boost %command%
+        sudo bash -c "cat << 'EOF' > $wrapper_bin
+#!/usr/bin/env bash
+if command -v numactl &>/dev/null; then
+    exec numactl --interleave=all \"\$@\"
+else
+    exec \"\$@\"
+fi
+EOF"
+        sudo chmod +x "$wrapper_bin"
+
+        # Make the custom Vulkan driver the one loaded at login/boot
+        echo "VK_DRIVER_FILES=${icd_json}" | sudo tee "$boot_conf" >/dev/null
+
+        # ---- Silence the MangoHud "layer API version 1.3 is older than 1.4" loader warning ----
+        local layer_user_dir="${target_home}/.local/share/vulkan/implicit_layer.d"
+        local layer_src layer_name layer_fixed=0
+        for layer_src in /usr/share/vulkan/implicit_layer.d/MangoHud*.json /usr/local/share/vulkan/implicit_layer.d/MangoHud*.json; do
+            [[ -f "$layer_src" ]] || continue
+            grep -qE '"api_version": *"1\.[0-3]' "$layer_src" || continue
+            layer_name=$(basename "$layer_src")
+            mkdir -p "$layer_user_dir"
+            sed -E 's/"api_version": *"1\.[0-3][^"]*"/"api_version": "1.4.0"/' "$layer_src" > "${layer_user_dir}/${layer_name}"
+            layer_fixed=$((layer_fixed + 1))
+        done
+        if [[ "$layer_fixed" -gt 0 ]]; then
+            chown -R "${target_user}":"${target_user}" "${target_home}/.local/share/vulkan" 2>/dev/null || true
+            echo -e "    ${DIM}MangoHud layer manifests updated to API 1.4 (${layer_fixed} file(s)) in ${layer_user_dir}${RESET}"
+        fi
+
+        echo -e "\n${GREEN}====================================================================${RESET}"
+        echo -e "  🎮 DIRECTMESH + FSR4 DRIVER INSTALLED (Mesa ${mesa_ver:-27.0.0-devel} @ ${mesa_sha:-?})"
+        echo -e "--------------------------------------------------------------------"
+        echo -e "   Loads automatically after reboot via: ${boot_conf}"
+        echo -e "   Steam fallback launch option, if a game ignores it:"
+        echo -e "   VK_DRIVER_FILES=\"${icd_json}\" %command%"
+        echo -e "${GREEN}====================================================================${RESET}"
+        print_success "DirectMesh + FSR4 graphics driver installed and set to load at boot."
+        (play_success_chime &>/dev/null &)
+        prompt_reboot
+        return 0
+    fi
+}
+
 install_bc250_mastag_fsr4_boot_driver() {
     local CYAN='\033[0;36m' local GREEN='\033[0;32m' local YELLOW='\033[1;33m'
     local RED='\033[0;31m' local DIM='\033[38;2;110;110;110m' local RESET='\033[0m'
@@ -5982,7 +6276,8 @@ EOF"
             echo -e "\033[0;94m      6) 🔧 Compile GFX1013 Fix Driver (Compute Queue + Mesh/Task Shaders, build only, Mesa 27.0.0-devel)\033[0m"
             echo -e "\033[1;33m      7) ⚡ Install GFX1013 Fix Driver + Load at Boot (Mesa 27.0.0-devel)\033[0m"
             echo -e "\033[0;94m      8) ⚡ Install MastaG DirectMesh + FSR4 Driver + Load at Boot (Mesa 27.0.0-devel)\033[0m"
-            echo -e "\033[1;33m      9) ↩️ Return back to main dashboard menu\033[0m"
+            echo -e "\033[0;94m      9) ⚡ Install MastaG DirectMesh + FSR4 Driver + Load at Boot CachyOS (Mesa 27.0.0-devel)\033[0m"
+            echo -e "\033[1;33m      10) ↩️ Return back to main dashboard menu\033[0m"
             echo -e "\033[0;36m====================================================================\033[0m"
             read -rp "👉 Enter selection index [1-8, 9 to return]: " sub_choice
 
@@ -6011,7 +6306,10 @@ EOF"
                 8)
                     install_bc250_mastag_fsr4_boot_driver
                     ;;
-                9|*)
+                9)
+                    install_bc250_mastag_fsr4_boot_driver_cachyOS
+                    ;;
+                10|*)
                     echo -e "\nReturning to dashboard..."
                     sleep 1
                     ;;
