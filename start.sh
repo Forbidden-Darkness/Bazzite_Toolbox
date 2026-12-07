@@ -6028,6 +6028,224 @@ EOF"
     fi
 }
 
+set_bazzite_gtt() {
+    local target_gb="${1:-14}"
+    local pages=$(( target_gb * 262144 )) # 1 GiB = 262144 4K pages
+    local run_sudo=""
+    [[ $EUID -ne 0 ]] && run_sudo="sudo"
+
+    if ! command -v rpm-ostree &>/dev/null; then
+        echo "[ERROR] rpm-ostree not found. Are you running on Bazzite?"
+        return 1
+    fi
+
+    echo "[INFO] Setting Bazzite GTT limit to ${target_gb} GiB (${pages} pages)..."
+
+    # Remove any existing ttm page limit args first to prevent duplicates
+    local current_kargs
+    current_kargs=$($run_sudo rpm-ostree kargs)
+    for param in ttm.pages_limit ttm.page_pool_size; do
+        for existing in $(echo "$current_kargs" | grep -oE "${param}=[^ ]+"); do
+            $run_sudo rpm-ostree kargs --delete-if-present="$existing" >/dev/null
+        done
+    done
+
+    # Append the updated kernel arguments
+    $run_sudo rpm-ostree kargs \
+        --append-if-missing="ttm.pages_limit=${pages}" \
+        --append-if-missing="ttm.page_pool_size=${pages}"
+
+    echo "[OK] Bazzite GTT updated to ${target_gb} GiB. Reboot required to take effect."
+}
+
+set_cachyos_gtt() {
+    local target_gb="${1:-14}"
+    local pages=$(( target_gb * 262144 )) # 1 GiB = 262144 4K pages
+    local new_args="ttm.pages_limit=${pages} ttm.page_pool_size=${pages}"
+    local run_sudo=""
+    [[ $EUID -ne 0 ]] && run_sudo="sudo"
+
+    echo "[INFO] Setting CachyOS GTT limit to ${target_gb} GiB (${pages} pages)..."
+
+    # 1. CachyOS sdboot-manage (systemd-boot wrapper)
+    if command -v sdboot-manage &>/dev/null && [[ -f /etc/sdboot-manage.conf ]]; then
+        echo "[INFO] Detected sdboot-manage..."
+        $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^" ]+//g' /etc/sdboot-manage.conf
+        $run_sudo sed -i -E 's/  +/ /g' /etc/sdboot-manage.conf
+        if grep -q '^LINUX_OPTIONS=' /etc/sdboot-manage.conf; then
+            $run_sudo sed -i -E "s|^(LINUX_OPTIONS=\"[^\"]*)\"|\1 ${new_args}\"|" /etc/sdboot-manage.conf
+            $run_sudo sed -i -E 's/LINUX_OPTIONS=" /LINUX_OPTIONS="/' /etc/sdboot-manage.conf
+        else
+            echo "LINUX_OPTIONS=\"${new_args}\"" | $run_sudo tee -a /etc/sdboot-manage.conf >/dev/null
+        fi
+        $run_sudo sdboot-manage gen
+
+    # 2. Raw systemd-boot entries
+    elif [[ -d /boot/loader/entries ]] && ls /boot/loader/entries/*.conf &>/dev/null; then
+        echo "[INFO] Detected systemd-boot entries..."
+        for entry in /boot/loader/entries/*.conf; do
+            [[ "$entry" == *fallback* ]] && continue
+            $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^ ]+//g' "$entry"
+            $run_sudo sed -i -E 's/  +/ /g' "$entry"
+            $run_sudo sed -i -E "/^options / s|$| ${new_args}|" "$entry"
+        done
+
+    # 3. GRUB
+    elif [[ -f /etc/default/grub ]] && command -v grub-mkconfig &>/dev/null; then
+        echo "[INFO] Detected GRUB..."
+        $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^" ]+//g' /etc/default/grub
+        $run_sudo sed -i -E 's/  +/ /g' /etc/default/grub
+        $run_sudo sed -i -E "s|^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*)\"|\1 ${new_args}\"|" /etc/default/grub
+        $run_sudo sed -i -E 's/GRUB_CMDLINE_LINUX_DEFAULT=" /GRUB_CMDLINE_LINUX_DEFAULT="/' /etc/default/grub
+        $run_sudo grub-mkconfig -o /boot/grub/grub.cfg
+
+    # 4. Limine
+    elif [[ -f /etc/default/limine ]] && command -v limine-mkinitcpio &>/dev/null; then
+        echo "[INFO] Detected Limine..."
+        $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^" ]+//g' /etc/default/limine
+        $run_sudo sed -i -E 's/  +/ /g' /etc/default/limine
+        $run_sudo sed -i -E "s|^(KERNEL_CMDLINE\[default\]=\"[^\"]*)\"|\1 ${new_args}\"|" /etc/default/limine
+        $run_sudo limine-mkinitcpio
+
+    else
+        echo "[ERROR] Could not detect a supported CachyOS bootloader (sdboot-manage, systemd-boot, GRUB, or Limine)."
+        return 1
+    fi
+
+    echo "[OK] CachyOS GTT updated to ${target_gb} GiB. Reboot required to take effect."
+}
+
+# Helper: Remove custom TTM limits to restore the kernel default (50% of RAM)
+reset_gtt() {
+    local os_type="$1"
+    local run_sudo=""
+    [[ $EUID -ne 0 ]] && run_sudo="sudo"
+
+    echo "[INFO] Resetting GTT to kernel default (50% of system RAM)..."
+
+    if [[ "$os_type" == "bazzite" ]]; then
+        local current_kargs
+        current_kargs=$($run_sudo rpm-ostree kargs)
+        for param in ttm.pages_limit ttm.page_pool_size; do
+            for existing in $(echo "$current_kargs" | grep -oE "${param}=[^ ]+"); do
+                $run_sudo rpm-ostree kargs --delete-if-present="$existing" >/dev/null
+            done
+        done
+    elif [[ "$os_type" == "cachyos" ]]; then
+        if command -v sdboot-manage &>/dev/null && [[ -f /etc/sdboot-manage.conf ]]; then
+            $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^" ]+//g; s/  +/ /g; s/LINUX_OPTIONS=" /LINUX_OPTIONS="/' /etc/sdboot-manage.conf
+            $run_sudo sdboot-manage gen
+        elif [[ -d /boot/loader/entries ]] && ls /boot/loader/entries/*.conf &>/dev/null; then
+            for entry in /boot/loader/entries/*.conf; do
+                [[ "$entry" == *fallback* ]] && continue
+                $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^ ]+//g; s/  +/ /g' "$entry"
+            done
+        elif [[ -f /etc/default/grub ]] && command -v grub-mkconfig &>/dev/null; then
+            $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^" ]+//g; s/  +/ /g; s/GRUB_CMDLINE_LINUX_DEFAULT=" /GRUB_CMDLINE_LINUX_DEFAULT="/' /etc/default/grub
+            $run_sudo grub-mkconfig -o /boot/grub/grub.cfg
+        elif [[ -f /etc/default/limine ]] && command -v limine-mkinitcpio &>/dev/null; then
+            $run_sudo sed -i -E 's/\bttm\.(pages_limit|page_pool_size)=[^" ]+//g; s/  +/ /g' /etc/default/limine
+            $run_sudo limine-mkinitcpio
+        fi
+    fi
+
+    echo "[OK] GTT reset to default. Reboot required to take effect."
+}
+
+# Interactive Menu for Bazzite & CachyOS
+gtt_menu() {
+    local target_os="${1:-}"
+    local total_ram_gb current_gtt_gb="Unknown"
+
+    # Auto-detect OS if not passed as an argument ("bazzite" or "cachyos")
+    if [[ -z "$target_os" && -f /etc/os-release ]]; then
+        if grep -qi "bazzite" /etc/os-release; then
+            target_os="bazzite"
+        elif grep -qi "cachyos" /etc/os-release; then
+            target_os="cachyos"
+        fi
+    fi
+
+    # Read total system RAM and current active GTT size in GiB
+    total_ram_gb=$(awk '/MemTotal/ {printf "%.1f", $2/1024/1024}' /proc/meminfo 2>/dev/null)
+    if [[ -r /sys/module/ttm/parameters/pages_limit ]]; then
+        local cur_pages
+        cur_pages=$(cat /sys/module/ttm/parameters/pages_limit)
+        current_gtt_gb=$(awk -v p="$cur_pages" 'BEGIN {printf "%.2f", (p * 4096) / (1024^3)}')
+    fi
+
+    while true; do
+        echo ""
+        echo "=========================================="
+        echo "        GPU GTT Memory Size Menu          "
+        echo "=========================================="
+        echo "  Detected OS  : ${target_os:-Unknown}"
+        echo "  System RAM   : ${total_ram_gb:-Unknown} GiB"
+        echo "  Current GTT  : ${current_gtt_gb} GiB"
+        echo "------------------------------------------"
+        echo "  1) 8 GiB   (Safe for 16 GiB RAM systems)"
+        echo "  2) 12 GiB  (Balanced for 16+ GiB RAM)"
+        echo "  3) 14 GiB  (Max recommended on 16 GiB RAM)"
+        echo "  4) 16 GiB  (For 24+ GiB RAM systems)"
+        echo "  5) Custom size (Enter GiB manually)"
+        echo "  6) Reset to Kernel Default (50% RAM)"
+        echo "  q) Cancel / Return"
+        echo "=========================================="
+        read -rp "Select GTT size option [1-6, q]: " choice
+
+        local selected_gb=""
+        case "$choice" in
+            1) selected_gb=8 ;;
+            2) selected_gb=12 ;;
+            3) selected_gb=14 ;;
+            4) selected_gb=16 ;;
+            5)
+                read -rp "Enter desired GTT size in GiB (e.g., 10, 14, 20): " custom_gb
+                if [[ ! "$custom_gb" =~ ^[1-9][0-9]*$ ]]; then
+                    echo "[ERROR] Please enter a valid positive whole number."
+                    continue
+                fi
+                selected_gb="$custom_gb"
+                ;;
+            6)
+                selected_gb="reset"
+                ;;
+            q|Q)
+                echo "[INFO] GTT configuration cancelled."
+                return 0
+                ;;
+            *)
+                echo "[ERROR] Invalid selection. Choose 1-6 or q."
+                continue
+                ;;
+        esac
+
+        # If OS wasn't auto-detected, ask which function to run
+        if [[ "$target_os" != "bazzite" && "$target_os" != "cachyos" ]]; then
+            echo ""
+            echo "Select target OS method:"
+            echo "  1) Bazzite (rpm-ostree)"
+            echo "  2) CachyOS (systemd-boot / GRUB / Limine)"
+            read -rp "Choose OS [1-2]: " os_choice
+            case "$os_choice" in
+                1) target_os="bazzite" ;;
+                2) target_os="cachyos" ;;
+                *) echo "[ERROR] Invalid OS choice."; continue ;;
+            esac
+        fi
+
+        # Execute the chosen action
+        if [[ "$selected_gb" == "reset" ]]; then
+            reset_gtt "$target_os"
+        elif [[ "$target_os" == "bazzite" ]]; then
+            set_bazzite_gtt "$selected_gb"
+        elif [[ "$target_os" == "cachyos" ]]; then
+            set_cachyos_gtt "$selected_gb"
+        fi
+        break
+    done
+}
+
 toggle_compute_queue_fix() {
     # 🚀 LOCAL ENVIRONMENT INSULATION: Hardcode tracking parameters securely
     local mesa_build_log="/var/log/bc250_toolbox.log"
@@ -6277,7 +6495,8 @@ EOF"
             echo -e "\033[1;33m      7) ⚡ Install GFX1013 Fix Driver + Load at Boot (Mesa 27.0.0-devel)\033[0m"
             echo -e "\033[0;94m      8) ⚡ Install MastaG DirectMesh + FSR4 Driver + Load at Boot (Mesa 27.0.0-devel)\033[0m"
             echo -e "\033[0;94m      9) ⚡ Install MastaG DirectMesh + FSR4 Driver + Load at Boot CachyOS (Mesa 27.0.0-devel)\033[0m"
-            echo -e "\033[1;33m      10) ↩️ Return back to main dashboard menu\033[0m"
+            echo -e "\033[1;33m      10) 🧠 Configure GPU GTT Memory Limit (Bazzite / CachyOS)\033[0m"
+            echo -e "\033[1;33m      11) ↩️ Return back to main dashboard menu\033[0m"
             echo -e "\033[0;36m====================================================================\033[0m"
             read -rp "👉 Enter selection index [1-8, 9 to return]: " sub_choice
 
@@ -6309,7 +6528,11 @@ EOF"
                 9)
                     install_bc250_mastag_fsr4_boot_driver_cachyOS
                     ;;
-                10|*)
+                10)
+                    gtt_menu
+                    ;;
+
+                11|*)
                     echo -e "\nReturning to dashboard..."
                     sleep 1
                     ;;
